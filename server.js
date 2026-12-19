@@ -7,33 +7,16 @@ const mc = require('minecraft-protocol');
 
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 
-function parseUsernames(rawList, fallback) {
-  if (typeof rawList === 'string' && rawList.trim()) {
-    const names = rawList
-      .split(',')
-      .map(s => s.trim())
-      .filter(Boolean);
-    if (names.length > 0) return [...new Set(names)].slice(0, 10);
-  }
-  if (Array.isArray(rawList) && rawList.length > 0) {
-    const names = rawList.map(s => String(s).trim()).filter(Boolean);
-    if (names.length > 0) return [...new Set(names)].slice(0, 10);
-  }
-  return fallback;
-}
-
 function loadConfig() {
   const fileCfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
-  const defaultNames = ['TomatoBot1', 'TomatoBot2', 'TomatoBot3', 'TomatoBot4', 'TomatoBot5'];
   return {
     ...fileCfg,
     host: process.env.MC_HOST || fileCfg.host,
-    port: process.env.MC_PORT ? Number(process.env.MC_PORT) : Number(fileCfg.port || 25565),
-    usernames: parseUsernames(process.env.MC_USERNAMES || fileCfg.usernames, defaultNames),
+    port: process.env.MC_PORT ? Number(process.env.MC_PORT) : Number(fileCfg.port),
+    username: process.env.MC_USERNAME || fileCfg.username,
     auth: process.env.MC_AUTH || fileCfg.auth || 'offline',
-    version: process.env.MC_VERSION ? process.env.MC_VERSION : (fileCfg.version || false),
+    version: process.env.MC_VERSION ? process.env.MC_VERSION : fileCfg.version,
     autoJoin: process.env.AUTO_JOIN !== undefined ? process.env.AUTO_JOIN === 'true' : Boolean(fileCfg.autoJoin),
-    joinDelayMs: process.env.JOIN_DELAY_MS ? Number(process.env.JOIN_DELAY_MS) : Number(fileCfg.joinDelayMs || 6000),
     loginCommand: process.env.LOGIN_COMMAND !== undefined ? process.env.LOGIN_COMMAND : (fileCfg.loginCommand || '')
   };
 }
@@ -48,7 +31,7 @@ function saveConfig(cfg) {
 
 let config = loadConfig();
 
-const MAX_LOGS = 160;
+const MAX_LOGS = 120;
 const logs = [];
 
 function addLog(level, message) {
@@ -59,79 +42,54 @@ function addLog(level, message) {
   };
   logs.push(entry);
   if (logs.length > MAX_LOGS) logs.shift();
-  console.log(`[${entry.time.slice(11, 19)}] [${level}] ${message}`);
+  const prefix = `[${entry.time.slice(11, 19)}] [${level}]`;
+  console.log(`${prefix} ${message}`);
 }
 
-const serverState = {
-  status: 'UNKNOWN', // ONLINE | OFFLINE | UNKNOWN
-  host: config.host,
-  port: config.port,
-  playersOnline: null,
-  playersMax: null,
-  version: null,
-  latencyMs: null,
-  motd: '',
-  lastCheckAt: null,
-  lastSuccessfulCheckAt: null,
-  lastError: null
-};
-
-let autoJoin = Boolean(config.autoJoin);
-let pingTimer = null;
-let pingInFlight = false;
-let staggeredTimers = [];
-
-// Map<username, BotSlot>
-const botSlots = new Map();
-
-function createSlot(username) {
-  return {
-    username,
+// Independent state: SERVER STATUS vs BOT STATUS
+const state = {
+  server: {
+    status: 'UNKNOWN', // ONLINE | OFFLINE | UNKNOWN
+    host: config.host,
+    port: config.port,
+    playersOnline: null,
+    playersMax: null,
+    version: null,
+    latencyMs: null,
+    motd: '',
+    lastCheckAt: null,
+    lastSuccessfulCheckAt: null,
+    lastError: null
+  },
+  bot: {
     status: 'DISCONNECTED', // CONNECTED | CONNECTING | DISCONNECTED
+    username: config.username,
     connectedAt: null,
     position: null,
     health: null,
     food: null,
     lastDisconnectReason: null,
     reconnectAttempts: 0,
-    nextReconnectAt: null,
-    manualStop: !autoJoin,
-    instance: null,
-    antiAfkTimer: null,
-    reconnectTimer: null
-  };
-}
+    nextReconnectAt: null
+  },
+  autoJoin: Boolean(config.autoJoin)
+};
 
-function syncSlotsWithConfig() {
-  const desired = new Set(config.usernames);
-
-  // Stop & remove bots no longer in config
-  for (const [name] of botSlots.entries()) {
-    if (!desired.has(name)) {
-      disconnectBot(name, 'Removed from roster');
-      botSlots.delete(name);
-    }
-  }
-
-  // Add new bots
-  for (const name of config.usernames) {
-    if (!botSlots.has(name)) {
-      botSlots.set(name, createSlot(name));
-    }
-  }
-}
-
-function clearStaggeredTimers() {
-  for (const t of staggeredTimers) clearTimeout(t);
-  staggeredTimers = [];
-}
+let botInstance = null;
+let antiAfkTimer = null;
+let reconnectTimer = null;
+let pingTimer = null;
+let manualStop = !state.autoJoin;
+let pingInFlight = false;
 
 function extractMotd(desc) {
   if (!desc) return '';
   if (typeof desc === 'string') return desc.replace(/§[0-9a-fk-or]/gi, '').trim();
   let text = typeof desc.text === 'string' ? desc.text : '';
   if (Array.isArray(desc.extra)) {
-    for (const part of desc.extra) text += extractMotd(part);
+    for (const part of desc.extra) {
+      text += extractMotd(part);
+    }
   }
   return text.replace(/§[0-9a-fk-or]/gi, '').trim();
 }
@@ -166,8 +124,8 @@ async function resolveTarget(host, port) {
 async function checkServerStatus() {
   if (pingInFlight) return;
   pingInFlight = true;
-  serverState.host = config.host;
-  serverState.port = Number(config.port) || 25565;
+  state.server.host = config.host;
+  state.server.port = Number(config.port) || 25565;
 
   const start = Date.now();
   try {
@@ -186,58 +144,67 @@ async function checkServerStatus() {
     const versionName = res.version?.name || null;
     const offlineBanner = isAternosOfflineMotd(motd, versionName);
 
-    serverState.lastCheckAt = nowIso;
-    serverState.lastSuccessfulCheckAt = nowIso;
-    serverState.latencyMs = typeof res.latency === 'number' ? res.latency : Date.now() - start;
-    serverState.motd = motd;
-    serverState.version = versionName;
-    serverState.playersOnline = res.players?.online ?? null;
-    serverState.playersMax = res.players?.max ?? null;
-    serverState.lastError = null;
+    state.server.lastCheckAt = nowIso;
+    state.server.lastSuccessfulCheckAt = nowIso;
+    state.server.latencyMs = typeof res.latency === 'number' ? res.latency : Date.now() - start;
+    state.server.motd = motd;
+    state.server.version = versionName;
+    state.server.playersOnline = res.players?.online ?? null;
+    state.server.playersMax = res.players?.max ?? null;
+    state.server.lastError = null;
 
-    const prevStatus = serverState.status;
-    serverState.status = offlineBanner ? 'OFFLINE' : 'ONLINE';
+    const prevStatus = state.server.status;
+    state.server.status = offlineBanner ? 'OFFLINE' : 'ONLINE';
 
-    if (prevStatus !== serverState.status) {
-      addLog('INFO', `Server status changed: ${prevStatus} -> ${serverState.status} (${motd || 'no MOTD'})`);
+    if (prevStatus !== state.server.status) {
+      addLog('INFO', `Server status changed: ${prevStatus} -> ${state.server.status} (${motd || 'no MOTD'})`);
     }
 
-    if (serverState.status === 'ONLINE' && autoJoin) {
-      connectIdleBotsStaggered();
+    if (
+      state.server.status === 'ONLINE' &&
+      state.autoJoin &&
+      !manualStop &&
+      state.bot.status === 'DISCONNECTED' &&
+      !reconnectTimer
+    ) {
+      connectBot();
     }
   } catch (err) {
-    const prevStatus = serverState.status;
-    serverState.lastCheckAt = new Date().toISOString();
-    serverState.lastError = err.message || 'Ping failed';
-    serverState.status = prevStatus === 'UNKNOWN' ? 'UNKNOWN' : 'OFFLINE';
-    if (prevStatus !== serverState.status) {
-      addLog('WARN', `Server ping failed (${serverState.lastError}); status -> ${serverState.status}`);
+    const prevStatus = state.server.status;
+    state.server.lastCheckAt = new Date().toISOString();
+    state.server.lastError = err.message || 'Ping failed';
+    state.server.status = prevStatus === 'UNKNOWN' ? 'UNKNOWN' : 'OFFLINE';
+    if (prevStatus !== state.server.status) {
+      addLog('WARN', `Server ping failed (${state.server.lastError}); status -> ${state.server.status}`);
     }
   } finally {
     pingInFlight = false;
   }
 }
 
-function clearSlotTimers(slot) {
-  if (slot.antiAfkTimer) {
-    clearTimeout(slot.antiAfkTimer);
-    slot.antiAfkTimer = null;
+function clearAntiAfk() {
+  if (antiAfkTimer) {
+    clearTimeout(antiAfkTimer);
+    antiAfkTimer = null;
   }
-  if (slot.reconnectTimer) {
-    clearTimeout(slot.reconnectTimer);
-    slot.reconnectTimer = null;
-  }
-  slot.nextReconnectAt = null;
 }
 
-function scheduleAntiAfk(slot, bot) {
-  if (slot.antiAfkTimer) clearTimeout(slot.antiAfkTimer);
-  const baseMs = Math.max(10000, Number(config.antiAfkIntervalMs) || 25000);
-  const jitter = Math.floor((Math.random() - 0.5) * 10000);
-  const delay = Math.max(7000, baseMs + jitter);
+function clearReconnect() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  state.bot.nextReconnectAt = null;
+}
 
-  slot.antiAfkTimer = setTimeout(() => {
-    if (!bot || bot !== slot.instance || slot.status !== 'CONNECTED') return;
+function scheduleAntiAfk(bot) {
+  clearAntiAfk();
+  const baseMs = Math.max(8000, Number(config.antiAfkIntervalMs) || 25000);
+  const jitter = Math.floor((Math.random() - 0.5) * 8000);
+  const delay = Math.max(6000, baseMs + jitter);
+
+  antiAfkTimer = setTimeout(() => {
+    if (!bot || bot !== botInstance || state.bot.status !== 'CONNECTED') return;
 
     try {
       const action = Math.floor(Math.random() * 4);
@@ -248,75 +215,68 @@ function scheduleAntiAfk(slot, bot) {
       } else if (action === 1) {
         bot.setControlState('jump', true);
         setTimeout(() => {
-          if (bot === slot.instance) bot.setControlState('jump', false);
-        }, 320);
+          if (bot === botInstance) bot.setControlState('jump', false);
+        }, 350);
       } else if (action === 2) {
         bot.setControlState('sneak', true);
         bot.swingArm('right');
         setTimeout(() => {
-          if (bot === slot.instance) bot.setControlState('sneak', false);
-        }, 650);
+          if (bot === botInstance) bot.setControlState('sneak', false);
+        }, 700);
       } else {
         bot.setControlState('forward', true);
         setTimeout(() => {
-          if (bot !== slot.instance) return;
+          if (bot !== botInstance) return;
           bot.setControlState('forward', false);
           bot.setControlState('back', true);
           setTimeout(() => {
-            if (bot === slot.instance) bot.setControlState('back', false);
-          }, 280);
-        }, 280);
+            if (bot === botInstance) bot.setControlState('back', false);
+          }, 300);
+        }, 300);
       }
 
       if (bot.entity?.position) {
         const p = bot.entity.position;
-        slot.position = {
+        state.bot.position = {
           x: Number(p.x.toFixed(1)),
           y: Number(p.y.toFixed(1)),
           z: Number(p.z.toFixed(1))
         };
       }
-      slot.health = typeof bot.health === 'number' ? Math.round(bot.health) : slot.health;
-      slot.food = typeof bot.food === 'number' ? Math.round(bot.food) : slot.food;
+      state.bot.health = typeof bot.health === 'number' ? Math.round(bot.health) : state.bot.health;
+      state.bot.food = typeof bot.food === 'number' ? Math.round(bot.food) : state.bot.food;
     } catch (err) {
-      addLog('WARN', `[${slot.username}] Anti-AFK error: ${err.message}`);
+      addLog('WARN', `Anti-AFK step error: ${err.message}`);
     }
 
-    scheduleAntiAfk(slot, bot);
+    scheduleAntiAfk(bot);
   }, delay);
 }
 
-function scheduleReconnect(slot, reason) {
-  if (slot.reconnectTimer) {
-    clearTimeout(slot.reconnectTimer);
-    slot.reconnectTimer = null;
-  }
-  if (slot.manualStop || !autoJoin) return;
+function scheduleReconnect(reason) {
+  clearReconnect();
+  if (manualStop || !state.autoJoin) return;
 
-  slot.reconnectAttempts += 1;
-  const base = Math.max(6000, Number(config.reconnectDelayMs) || 15000);
+  state.bot.reconnectAttempts += 1;
+  const base = Math.max(5000, Number(config.reconnectDelayMs) || 15000);
   const maxDelay = Math.max(base, Number(config.maxReconnectDelayMs) || 60000);
-  const extraJitter = Math.floor(Math.random() * 4000);
-  const delay = Math.min(maxDelay, base * Math.pow(1.5, Math.min(slot.reconnectAttempts - 1, 5))) + extraJitter;
+  const delay = Math.min(maxDelay, base * Math.pow(1.5, Math.min(state.bot.reconnectAttempts - 1, 5)));
   const roundedMs = Math.round(delay);
 
-  slot.nextReconnectAt = new Date(Date.now() + roundedMs).toISOString();
-  addLog('INFO', `[${slot.username}] Reconnecting in ${(roundedMs / 1000).toFixed(0)}s (${reason})`);
+  state.bot.nextReconnectAt = new Date(Date.now() + roundedMs).toISOString();
+  addLog('INFO', `Reconnecting in ${(roundedMs / 1000).toFixed(0)}s (reason: ${reason})`);
 
-  slot.reconnectTimer = setTimeout(() => {
-    slot.reconnectTimer = null;
-    slot.nextReconnectAt = null;
-    if (!slot.manualStop && autoJoin) {
-      connectBot(slot.username);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    state.bot.nextReconnectAt = null;
+    if (!manualStop && state.autoJoin) {
+      connectBot();
     }
   }, roundedMs);
 }
 
-function cleanupSlotBot(slot, bot) {
-  if (slot.antiAfkTimer) {
-    clearTimeout(slot.antiAfkTimer);
-    slot.antiAfkTimer = null;
-  }
+function cleanupBot(bot) {
+  clearAntiAfk();
   if (bot) {
     try {
       bot.removeAllListeners();
@@ -324,32 +284,29 @@ function cleanupSlotBot(slot, bot) {
       // ignore
     }
   }
-  if (bot === slot.instance) {
-    slot.instance = null;
+  if (bot === botInstance) {
+    botInstance = null;
   }
-  slot.status = 'DISCONNECTED';
-  slot.connectedAt = null;
-  slot.position = null;
+  state.bot.status = 'DISCONNECTED';
+  state.bot.connectedAt = null;
+  state.bot.position = null;
 }
 
-function connectBot(username) {
-  const slot = botSlots.get(username);
-  if (!slot) return;
-  if (slot.instance || slot.status === 'CONNECTING' || slot.status === 'CONNECTED') return;
-
-  if (slot.reconnectTimer) {
-    clearTimeout(slot.reconnectTimer);
-    slot.reconnectTimer = null;
-    slot.nextReconnectAt = null;
+function connectBot() {
+  if (botInstance || state.bot.status === 'CONNECTING' || state.bot.status === 'CONNECTED') {
+    return;
   }
-  slot.manualStop = false;
-  slot.status = 'CONNECTING';
-  addLog('INFO', `[${username}] Connecting to ${config.host}:${config.port}...`);
+  clearReconnect();
+  manualStop = false;
+
+  state.bot.status = 'CONNECTING';
+  state.bot.username = config.username;
+  addLog('INFO', `Connecting as ${config.username} to ${config.host}:${config.port}...`);
 
   const options = {
     host: config.host,
     port: Number(config.port) || 25565,
-    username,
+    username: config.username,
     auth: config.auth || 'offline',
     version: config.version || false,
     hideErrors: false
@@ -359,64 +316,65 @@ function connectBot(username) {
   try {
     bot = mineflayer.createBot(options);
   } catch (err) {
-    slot.status = 'DISCONNECTED';
-    slot.lastDisconnectReason = err.message;
-    addLog('ERROR', `[${username}] Create failed: ${err.message}`);
-    scheduleReconnect(slot, err.message);
+    state.bot.status = 'DISCONNECTED';
+    state.bot.lastDisconnectReason = err.message;
+    addLog('ERROR', `Failed to create bot: ${err.message}`);
+    scheduleReconnect(err.message);
     return;
   }
 
-  slot.instance = bot;
+  botInstance = bot;
 
   bot.once('login', () => {
-    if (bot !== slot.instance) return;
-    addLog('INFO', `[${username}] Logged in (protocol ${bot.version}).`);
+    if (bot !== botInstance) return;
+    addLog('INFO', `Logged in as ${bot.username} (protocol ${bot.version}). Waiting for spawn...`);
   });
 
   bot.on('spawn', () => {
-    if (bot !== slot.instance) return;
-    const firstSpawn = slot.status !== 'CONNECTED';
-    slot.status = 'CONNECTED';
-    slot.reconnectAttempts = 0;
-    slot.lastDisconnectReason = null;
-    if (!slot.connectedAt) slot.connectedAt = new Date().toISOString();
-
+    if (bot !== botInstance) return;
+    const firstSpawn = state.bot.status !== 'CONNECTED';
+    state.bot.status = 'CONNECTED';
+    state.bot.reconnectAttempts = 0;
+    state.bot.lastDisconnectReason = null;
+    if (!state.bot.connectedAt) {
+      state.bot.connectedAt = new Date().toISOString();
+    }
     if (bot.entity?.position) {
       const p = bot.entity.position;
-      slot.position = {
+      state.bot.position = {
         x: Number(p.x.toFixed(1)),
         y: Number(p.y.toFixed(1)),
         z: Number(p.z.toFixed(1))
       };
     }
-    slot.health = typeof bot.health === 'number' ? Math.round(bot.health) : null;
-    slot.food = typeof bot.food === 'number' ? Math.round(bot.food) : null;
+    state.bot.health = typeof bot.health === 'number' ? Math.round(bot.health) : null;
+    state.bot.food = typeof bot.food === 'number' ? Math.round(bot.food) : null;
 
     if (firstSpawn) {
-      addLog('INFO', `[${username}] Spawned at (${slot.position?.x}, ${slot.position?.y}, ${slot.position?.z})`);
+      addLog('INFO', `Bot spawned in world at (${state.bot.position?.x}, ${state.bot.position?.y}, ${state.bot.position?.z})`);
       if (config.loginCommand && config.loginCommand.trim()) {
         setTimeout(() => {
-          if (bot === slot.instance && slot.status === 'CONNECTED') {
+          if (bot === botInstance && state.bot.status === 'CONNECTED') {
             bot.chat(config.loginCommand.trim());
-            addLog('INFO', `[${username}] Sent login command.`);
+            addLog('INFO', 'Sent configured login command.');
           }
         }, 2500);
       }
-      scheduleAntiAfk(slot, bot);
+      scheduleAntiAfk(bot);
     }
   });
 
   bot.on('health', () => {
-    if (bot !== slot.instance) return;
-    slot.health = Math.round(bot.health);
-    slot.food = Math.round(bot.food);
+    if (bot !== botInstance) return;
+    state.bot.health = Math.round(bot.health);
+    state.bot.food = Math.round(bot.food);
   });
 
   bot.on('death', () => {
-    if (bot !== slot.instance) return;
-    addLog('WARN', `[${username}] Died; respawning.`);
+    if (bot !== botInstance) return;
+    addLog('WARN', 'Bot died; requesting respawn.');
     setTimeout(() => {
-      if (bot === slot.instance) {
+      if (bot === botInstance) {
         try {
           bot.respawn();
         } catch {
@@ -427,37 +385,35 @@ function connectBot(username) {
   });
 
   bot.on('kicked', (reason) => {
-    if (bot !== slot.instance) return;
+    if (bot !== botInstance) return;
     const text = typeof reason === 'string' ? reason : JSON.stringify(reason);
-    slot.lastDisconnectReason = `Kicked: ${text}`;
-    addLog('WARN', `[${username}] Kicked: ${text}`);
+    state.bot.lastDisconnectReason = `Kicked: ${text}`;
+    addLog('WARN', `Bot kicked: ${text}`);
   });
 
   bot.on('error', (err) => {
-    if (bot !== slot.instance) return;
-    slot.lastDisconnectReason = err.message || String(err);
-    addLog('ERROR', `[${username}] Error: ${slot.lastDisconnectReason}`);
+    if (bot !== botInstance) return;
+    state.bot.lastDisconnectReason = err.message || String(err);
+    addLog('ERROR', `Bot error: ${state.bot.lastDisconnectReason}`);
   });
 
   bot.on('end', (reason) => {
-    if (bot !== slot.instance) return;
-    const r = reason || slot.lastDisconnectReason || 'Connection closed';
-    slot.lastDisconnectReason = r;
-    addLog('WARN', `[${username}] Disconnected: ${r}`);
-    cleanupSlotBot(slot, bot);
-    scheduleReconnect(slot, r);
+    if (bot !== botInstance) return;
+    const r = reason || state.bot.lastDisconnectReason || 'Connection closed';
+    state.bot.lastDisconnectReason = r;
+    addLog('WARN', `Disconnected: ${r}`);
+    cleanupBot(bot);
+    scheduleReconnect(r);
   });
 }
 
-function disconnectBot(username, reason = 'Stopped by user') {
-  const slot = botSlots.get(username);
-  if (!slot) return;
-  slot.manualStop = true;
-  clearSlotTimers(slot);
-  const bot = slot.instance;
+function disconnectBot(reason = 'Stopped by user') {
+  manualStop = true;
+  clearReconnect();
+  const bot = botInstance;
   if (bot) {
-    addLog('INFO', `[${username}] Disconnecting (${reason})...`);
-    cleanupSlotBot(slot, bot);
+    addLog('INFO', `Disconnecting bot (${reason})...`);
+    cleanupBot(bot);
     try {
       bot.quit(reason);
     } catch {
@@ -468,171 +424,82 @@ function disconnectBot(username, reason = 'Stopped by user') {
       }
     }
   } else {
-    slot.status = 'DISCONNECTED';
+    state.bot.status = 'DISCONNECTED';
   }
 }
 
-function connectAllStaggered(force = false) {
-  clearStaggeredTimers();
-  const gap = Math.max(3000, Number(config.joinDelayMs) || 6000);
-  let idx = 0;
-
-  for (const [username, slot] of botSlots.entries()) {
-    if (force) slot.manualStop = false;
-    if (slot.manualStop) continue;
-    if (slot.status === 'CONNECTED' || slot.status === 'CONNECTING') continue;
-
-    const delay = idx * gap;
-    idx += 1;
-    const t = setTimeout(() => {
-      if (!slot.manualStop) connectBot(username);
-    }, delay);
-    staggeredTimers.push(t);
-  }
-}
-
-function connectIdleBotsStaggered() {
-  if (staggeredTimers.length > 0) return;
-  const gap = Math.max(3000, Number(config.joinDelayMs) || 6000);
-  let idx = 0;
-
-  for (const [username, slot] of botSlots.entries()) {
-    if (slot.manualStop || slot.status !== 'DISCONNECTED' || slot.reconnectTimer) continue;
-    const delay = idx * gap;
-    idx += 1;
-    const t = setTimeout(() => {
-      if (!slot.manualStop && autoJoin && slot.status === 'DISCONNECTED') {
-        connectBot(username);
-      }
-    }, delay);
-    staggeredTimers.push(t);
-  }
-
-  if (idx > 0) {
-    const clearT = setTimeout(() => {
-      staggeredTimers = [];
-    }, idx * gap + 1000);
-    staggeredTimers.push(clearT);
-  }
-}
-
-function disconnectAll(reason = 'Stopped all bots') {
-  clearStaggeredTimers();
-  for (const username of botSlots.keys()) {
-    disconnectBot(username, reason);
-  }
-}
-
-syncSlotsWithConfig();
-
-// Express Web Dashboard + Keep-Alive Health Endpoint
 const app = express();
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
 
 app.get('/health', (_req, res) => {
-  const connectedCount = [...botSlots.values()].filter(s => s.status === 'CONNECTED').length;
   res.json({
     ok: true,
-    serverStatus: serverState.status,
-    botsConnected: connectedCount,
-    botsTotal: botSlots.size,
+    serverStatus: state.server.status,
+    botStatus: state.bot.status,
     uptimeSec: Math.floor(process.uptime())
   });
 });
 
 app.get('/api/status', (_req, res) => {
-  const bots = [...botSlots.values()].map(s => ({
-    username: s.username,
-    status: s.status,
-    connectedAt: s.connectedAt,
-    position: s.position,
-    health: s.health,
-    food: s.food,
-    lastDisconnectReason: s.lastDisconnectReason,
-    reconnectAttempts: s.reconnectAttempts,
-    nextReconnectAt: s.nextReconnectAt
-  }));
-
   res.json({
-    server: serverState,
-    bots,
-    autoJoin,
+    server: state.server,
+    bot: state.bot,
+    autoJoin: state.autoJoin,
     config: {
       host: config.host,
       port: config.port,
-      usernames: config.usernames,
+      username: config.username,
+      auth: config.auth,
       version: config.version || '',
-      joinDelayMs: config.joinDelayMs
+      antiAfkIntervalMs: config.antiAfkIntervalMs,
+      reconnectDelayMs: config.reconnectDelayMs
     },
-    logs: logs.slice(-60)
+    logs: logs.slice(-50)
   });
 });
 
-app.post('/api/bots/start-all', (_req, res) => {
-  connectAllStaggered(true);
-  res.json({ ok: true });
+app.post('/api/bot/start', (_req, res) => {
+  manualStop = false;
+  connectBot();
+  res.json({ ok: true, botStatus: state.bot.status });
 });
 
-app.post('/api/bots/stop-all', (_req, res) => {
-  disconnectAll('Manual stop all');
-  res.json({ ok: true });
+app.post('/api/bot/stop', (_req, res) => {
+  disconnectBot('Manual stop from dashboard');
+  res.json({ ok: true, botStatus: state.bot.status });
 });
 
-app.post('/api/bots/:username/start', (req, res) => {
-  const name = req.params.username;
-  if (!botSlots.has(name)) return res.status(404).json({ ok: false, error: 'Bot not found' });
-  connectBot(name);
-  res.json({ ok: true });
-});
-
-app.post('/api/bots/:username/stop', (req, res) => {
-  const name = req.params.username;
-  if (!botSlots.has(name)) return res.status(404).json({ ok: false, error: 'Bot not found' });
-  disconnectBot(name, 'Manual stop');
-  res.json({ ok: true });
-});
-
-app.post('/api/autojoin', (req, res) => {
-  autoJoin = Boolean(req.body?.autoJoin);
-  config.autoJoin = autoJoin;
+app.post('/api/bot/autojoin', (req, res) => {
+  state.autoJoin = Boolean(req.body?.autoJoin);
+  config.autoJoin = state.autoJoin;
   saveConfig(config);
-  addLog('INFO', `Auto-join set to ${autoJoin ? 'ON' : 'OFF'}`);
-  if (!autoJoin) {
-    clearStaggeredTimers();
-    for (const slot of botSlots.values()) {
-      if (slot.reconnectTimer) {
-        clearTimeout(slot.reconnectTimer);
-        slot.reconnectTimer = null;
-        slot.nextReconnectAt = null;
-      }
-    }
-  }
-  res.json({ ok: true, autoJoin });
+  addLog('INFO', `Auto-join set to ${state.autoJoin ? 'ON' : 'OFF'}`);
+  if (!state.autoJoin) clearReconnect();
+  res.json({ ok: true, autoJoin: state.autoJoin });
 });
 
 app.post('/api/ping', async (_req, res) => {
   await checkServerStatus();
-  res.json({ ok: true, server: serverState });
+  res.json({ ok: true, server: state.server });
 });
 
 app.post('/api/config', (req, res) => {
-  const { host, port, usernames, version } = req.body || {};
-  const parsedNames = parseUsernames(usernames, null);
-  if (!host || !parsedNames) {
-    return res.status(400).json({ ok: false, error: 'Host and at least 1 username are required.' });
+  const { host, port, username, version } = req.body || {};
+  if (!host || !username) {
+    return res.status(400).json({ ok: false, error: 'Host and username are required.' });
   }
-
+  const parsedPort = Number(port) || 25565;
   config.host = String(host).trim();
-  config.port = Number(port) || 25565;
-  config.usernames = parsedNames;
+  config.port = parsedPort;
+  config.username = String(username).trim();
   config.version = version && String(version).trim() ? String(version).trim() : false;
   saveConfig(config);
 
-  serverState.host = config.host;
-  serverState.port = config.port;
-  syncSlotsWithConfig();
-  addLog('INFO', `Config updated: ${config.usernames.length} bots -> ${config.host}:${config.port}`);
+  state.server.host = config.host;
+  state.server.port = config.port;
+  state.bot.username = config.username;
+  addLog('INFO', `Config updated: ${config.username}@${config.host}:${config.port}`);
 
   checkServerStatus();
   res.json({ ok: true });
@@ -640,22 +507,22 @@ app.post('/api/config', (req, res) => {
 
 const WEB_PORT = Number(process.env.PORT) || Number(config.webPort) || 3000;
 app.listen(WEB_PORT, '0.0.0.0', () => {
-  addLog('INFO', `Multi-Bot Dashboard running on port ${WEB_PORT} (${config.usernames.length} bots configured)`);
+  addLog('INFO', `Dashboard running on port ${WEB_PORT}`);
   checkServerStatus();
   pingTimer = setInterval(checkServerStatus, Math.max(10000, Number(config.pingIntervalMs) || 15000));
-  if (autoJoin) {
-    connectAllStaggered(true);
+  if (state.autoJoin) {
+    connectBot();
   }
 });
 
 process.on('SIGINT', () => {
   if (pingTimer) clearInterval(pingTimer);
-  disconnectAll('Process shutdown');
+  disconnectBot('Process shutdown');
   process.exit(0);
 });
 
 process.on('SIGTERM', () => {
   if (pingTimer) clearInterval(pingTimer);
-  disconnectAll('Process terminated');
+  disconnectBot('Process terminated');
   process.exit(0);
 });

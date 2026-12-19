@@ -1,17 +1,10 @@
 {
   "host": "TomatoSMP.aternos.me",
-  "port": 25565,
-  "usernames": [
-    "TomatoBot1",
-    "TomatoBot2",
-    "TomatoBot3",
-    "TomatoBot4",
-    "TomatoBot5"
-  ],
+  "port": 35074,
+  "username": "TomatoAFK",
   "auth": "offline",
   "version": false,
   "autoJoin": true,
-  "joinDelayMs": 6000,
   "pingIntervalMs": 15000,
   "reconnectDelayMs": 15000,
   "maxReconnectDelayMs": 60000,

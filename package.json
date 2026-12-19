@@ -1,7 +1,7 @@
 {
-  "name": "tomatosmp-multibot",
-  "version": "2.0.0",
-  "description": "Multi-player (5 bots) Minecraft AFK Bot with staggered join, real server ping, and mobile dashboard",
+  "name": "tomatosmp-afk-bot",
+  "version": "1.0.0",
+  "description": "24/7 Minecraft AFK Bot with real server ping, anti-AFK movement, auto-reconnect, and mobile web dashboard",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
